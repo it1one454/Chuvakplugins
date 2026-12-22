@@ -8,7 +8,7 @@
 
 ## 📦 Plugins
 
-| Plugin | Description | Version |
+| Plugin | Description | Version | Download |
 |---|---|---|
 | Smart Notes | Personal notes for every chat | 1.0 | [⬇ Download](https://raw.githubusercontent.com/it1one454/Chuvakplugins/refs/heads/main/plugins/smart_notes.plugin) |
 | FakeMessage | Fake message. Command: .Fake [message] | 1.0 | 
