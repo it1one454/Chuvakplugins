@@ -10,8 +10,12 @@
 
 | Plugin | Description | Version |
 |---|---|---|
-| Auto Reveal | Automatically reveals spoilers | 1.1 |
 | Smart Notes | Personal notes for every chat | 1.0 |
+| FakeMessage | Fake message. Command: .Fake [message] | 1.0 |
+| Verifity | Visual Hold/Major + verified checkmark | 1.0 |
+| TheKernel | Displays information about the device, processor, and kernel in a neofetch-style format when the .kernel command is run. | 1.0.0 |
+| Antispam | Collapses repeated messages and rapid-fire spam in chats | 1.0.0 |
+| Smart Notes | Personal notes for each Telegram chat | 1.1 |
 
 ## 📥 Installation
 1 способ
