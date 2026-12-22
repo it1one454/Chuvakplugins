@@ -1,0 +1,811 @@
+
+import os
+import json
+import time
+
+from typing import Any, Dict, List
+
+from base_plugin import BasePlugin, MenuItemData, MenuItemType
+
+from ui.settings import Header, Divider, Switch, Text
+from ui.alert import AlertDialogBuilder
+
+from client_utils import get_last_fragment
+
+from android_utils import copy_to_clipboard
+from android.view import Gravity
+from android.widget import (
+    LinearLayout,
+    TextView,
+    EditText,
+    CheckBox,
+)
+from android.text import InputType
+from android.graphics import Color
+from android.content.res import ColorStateList
+from java import jarray, jint
+from org.telegram.messenger import AndroidUtilities
+from org.telegram.ui.ActionBar import Theme
+
+from file_utils import (
+    get_plugins_dir,
+    get_documents_dir,
+    ensure_dir_exists,
+    read_file,
+    write_file,
+)
+
+
+__id__ = "smart_notes"
+__name__ = "Smart Notes"
+__description__ = "Личные заметки для каждого Telegram-чата."
+__author__ = "@sayfolk"
+__version__ = "1.1"
+__icon__ = "chuvak327/1"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+
+
+class SmartNotesPlugin(BasePlugin):
+
+    DATA_FOLDER = "smart_notes_data"
+    DATA_FILE = "notes.json"
+    EXPORT_FILE = "SmartNotes_Export.txt"
+
+    TAG_COLORS = ["🔴", "🟠", "🟡", "🟢", "🔵", "🟣"]
+
+    # ==========================================
+    # LIFECYCLE
+    # ==========================================
+
+    def on_plugin_load(self):
+        self.data_path = os.path.join(
+            get_plugins_dir(),
+            self.DATA_FOLDER,
+            self.DATA_FILE
+        )
+
+        self.notes = {}
+        self._load_notes()
+
+        self.add_menu_item(
+            MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                text="Smart Notes",
+                on_click=self._on_chat_menu_click,
+                subtext="Открыть заметку этого чата",
+                priority=10,
+            )
+        )
+
+        self.logger.info("Smart Notes loaded")
+
+    def on_plugin_unload(self):
+        self._save_notes()
+
+    # ==========================================
+    # THEME
+    # ==========================================
+
+    # Цвета берутся из активной темы exteraGram (а не из темы Android),
+    # заново при каждом открытии окна.
+    def _color(self, key_name, fallback):
+        try:
+            return Theme.getColor(getattr(Theme, key_name))
+        except Exception:
+            self.logger.exception("Theme color not found: " + key_name)
+            return fallback
+
+    def _state_colors(self, state, active, normal):
+        states = jarray(jarray(jint))([[state], [-state]])
+        return ColorStateList(states, jarray(jint)([active, normal]))
+
+    def _apply_theme_text(self, view, activity):
+        view.setTextColor(
+            self._color("key_dialogTextBlack", Color.BLACK)
+        )
+
+        hint = self._color("key_dialogTextHint", Color.GRAY)
+        accent = self._color("key_dialogInputFieldActivated", Color.BLUE)
+
+        try:
+            if isinstance(view, EditText):
+                view.setHintTextColor(hint)
+                # линия под полем ввода (16842908 = state_focused)
+                view.setBackgroundTintList(self._state_colors(
+                    16842908,
+                    accent,
+                    self._color("key_dialogInputField", Color.GRAY)
+                ))
+            elif isinstance(view, CheckBox):
+                # галочка (16842912 = state_checked)
+                view.setButtonTintList(
+                    self._state_colors(16842912, accent, hint)
+                )
+        except Exception:
+            self.logger.exception("Failed to tint view")
+
+    # ==========================================
+    # SETTINGS
+    # ==========================================
+
+    def create_settings(self) -> List[Any]:
+        return [
+            Header(text="Smart Notes"),
+
+            Switch(
+                key="enabled",
+                text="Включить плагин",
+                default=True,
+                subtext="Включает доступ к заметкам",
+            ),
+
+            Divider(),
+
+            Text(
+                text="Поиск по заметкам",
+                subtext="Найти заметку по тексту, чату или тегу",
+                on_click=self._settings_search,
+            ),
+
+            Text(
+                text="Все заметки",
+                subtext="Просмотр сохранённых заметок",
+                on_click=self._settings_all_notes,
+            ),
+
+            Text(
+                text="Экспорт в TXT",
+                subtext="Выгрузить все заметки",
+                on_click=self._settings_export,
+            ),
+
+            Divider(),
+
+            Text(
+                text="Smart Notes v1.2",
+                subtext="Локальное хранение заметок",
+            ),
+        ]
+
+    # ==========================================
+    # STORAGE
+    # ==========================================
+
+    def _load_notes(self):
+        try:
+            ensure_dir_exists(
+                os.path.dirname(self.data_path)
+            )
+
+            content = read_file(self.data_path)
+
+            if not content:
+                self.notes = {}
+                return
+
+            data = json.loads(content)
+
+            self.notes = data if isinstance(data, dict) else {}
+
+        except Exception:
+            self.logger.exception("Failed to load notes")
+            self.notes = {}
+
+    def _save_notes(self):
+        try:
+            ensure_dir_exists(
+                os.path.dirname(self.data_path)
+            )
+
+            content = json.dumps(
+                self.notes,
+                ensure_ascii=False,
+                indent=4
+            )
+
+            write_file(self.data_path, content)
+
+        except Exception:
+            self.logger.exception("Failed to save notes")
+
+    # ==========================================
+    # CHAT CONTEXT
+    # ==========================================
+
+    def _get_chat_id(self, context):
+        for key in ("dialog_id", "chatId", "chat_id"):
+            value = context.get(key)
+
+            if value is not None:
+                return str(value)
+
+        chat = context.get("chat")
+
+        if chat is not None:
+            try:
+                return str(chat.id)
+            except Exception:
+                pass
+
+            try:
+                return str(chat.getId())
+            except Exception:
+                pass
+
+        return None
+
+    def _get_chat_name(self, context, chat_id):
+        chat = context.get("chat")
+
+        if chat is not None:
+            for field in ("title", "first_name", "username"):
+                try:
+                    value = getattr(chat, field, None)
+
+                    if value:
+                        return str(value)
+                except Exception:
+                    pass
+
+        return "Чат " + str(chat_id)
+
+    def _on_chat_menu_click(self, context: Dict[str, Any]):
+        try:
+            if not self.get_setting("enabled", True):
+                return
+
+            chat_id = self._get_chat_id(context)
+
+            if not chat_id:
+                self._show_message(
+                    "Smart Notes",
+                    "Не удалось определить ID чата."
+                )
+                return
+
+            chat_name = self._get_chat_name(
+                context,
+                chat_id
+            )
+
+            self._open_editor(chat_id, chat_name)
+
+        except Exception:
+            self.logger.exception("Chat menu error")
+
+    # ==========================================
+    # UI HELPERS
+    # ==========================================
+
+    def _get_activity(self):
+        fragment = get_last_fragment()
+
+        if not fragment:
+            return None
+
+        return fragment.getParentActivity()
+
+    def _show_message(self, title, message):
+        activity = self._get_activity()
+
+        if not activity:
+            return
+
+        builder = AlertDialogBuilder(activity)
+
+        builder.set_title(title)
+        builder.set_message(message)
+
+        builder.set_positive_button(
+            "OK",
+            lambda b, w: b.dismiss()
+        )
+
+        builder.show()
+
+    def _make_layout(self, activity):
+        layout = LinearLayout(activity)
+
+        layout.setOrientation(
+            LinearLayout.VERTICAL
+        )
+
+        padding = AndroidUtilities.dp(16)
+
+        layout.setPadding(
+            padding,
+            padding,
+            padding,
+            padding
+        )
+
+        return layout
+
+    def _make_label(self, activity, text):
+        label = TextView(activity)
+
+        label.setText(text)
+        label.setTextSize(14)
+
+        self._apply_theme_text(
+            label,
+            activity
+        )
+
+        return label
+
+    # ==========================================
+    # EDITOR
+    # ==========================================
+
+    def _open_editor(self, chat_id, chat_name):
+        activity = self._get_activity()
+
+        if not activity:
+            return
+
+        note = self.notes.get(
+            str(chat_id),
+            {}
+        )
+
+        layout = self._make_layout(activity)
+
+        layout.addView(
+            self._make_label(
+                activity,
+                "Текст заметки"
+            )
+        )
+
+        content = EditText(activity)
+
+        content.setHint("Напиши что-нибудь...")
+        content.setGravity(Gravity.TOP)
+        content.setMinLines(5)
+        content.setMaxLines(10)
+
+        content.setInputType(
+            InputType.TYPE_CLASS_TEXT
+            | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        )
+
+        content.setText(
+            note.get("text", "")
+        )
+
+        self._apply_theme_text(
+            content,
+            activity
+        )
+
+        layout.addView(
+            content,
+            LinearLayout.LayoutParams(-1, -2)
+        )
+
+        layout.addView(
+            self._make_label(
+                activity,
+                "Теги через запятую"
+            )
+        )
+
+        tags_input = EditText(activity)
+
+        tags_input.setSingleLine(True)
+        tags_input.setHint("Работа, Важно, Личное")
+
+        tags_input.setText(
+            ", ".join(note.get("tags", []))
+        )
+
+        self._apply_theme_text(
+            tags_input,
+            activity
+        )
+
+        layout.addView(
+            tags_input,
+            LinearLayout.LayoutParams(-1, -2)
+        )
+
+        pinned = CheckBox(activity)
+
+        pinned.setText("Закрепить заметку")
+        pinned.setChecked(
+            bool(note.get("pinned", False))
+        )
+
+        self._apply_theme_text(
+            pinned,
+            activity
+        )
+
+        layout.addView(pinned)
+
+        builder = AlertDialogBuilder(activity)
+
+        builder.set_title(
+            "Заметка: " + chat_name
+        )
+
+        builder.set_view(layout)
+
+        def save_note(b, w):
+            text = str(
+                content.getText().toString()
+            ).strip()
+
+            tags = [
+                tag.strip()
+                for tag in str(
+                    tags_input.getText().toString()
+                ).split(",")
+                if tag.strip()
+            ]
+
+            is_pinned = bool(
+                pinned.isChecked()
+            )
+
+            if not text and not tags and not is_pinned:
+                self.notes.pop(
+                    str(chat_id),
+                    None
+                )
+
+            else:
+                self.notes[str(chat_id)] = {
+                    "chat_id": str(chat_id),
+                    "chat_name": str(chat_name),
+                    "text": text,
+                    "tags": tags,
+                    "pinned": is_pinned,
+                    "updated": time.strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    ),
+                }
+
+            self._save_notes()
+            b.dismiss()
+
+        def delete_note(b, w):
+            self.notes.pop(
+                str(chat_id),
+                None
+            )
+
+            self._save_notes()
+            b.dismiss()
+
+        builder.set_positive_button(
+            "Сохранить",
+            save_note
+        )
+
+        builder.set_negative_button(
+            "Отмена",
+            lambda b, w: b.dismiss()
+        )
+
+        if note:
+            builder.set_neutral_button(
+                "Удалить",
+                delete_note
+            )
+
+        builder.show()
+
+    # ==========================================
+    # TAGS
+    # ==========================================
+
+    def _tag_color(self, tag):
+        if not tag:
+            return ""
+
+        index = sum(
+            ord(char) for char in tag
+        ) % len(self.TAG_COLORS)
+
+        return self.TAG_COLORS[index]
+
+    def _format_note_title(self, note):
+        prefix = (
+            "📌 "
+            if note.get("pinned")
+            else ""
+        )
+
+        tags = note.get("tags", [])
+
+        tag_text = ""
+
+        if tags:
+            tag_text = "  " + " ".join(
+                self._tag_color(tag) + tag
+                for tag in tags[:3]
+            )
+
+        name = note.get(
+            "chat_name",
+            "Без названия"
+        )
+
+        return prefix + name + tag_text
+
+    # ==========================================
+    # SORTING
+    # ==========================================
+
+    def _sorted_notes(self):
+        return sorted(
+            self.notes.values(),
+            key=lambda note: (
+                not note.get("pinned", False),
+                note.get("updated", "")
+            )
+        )
+
+    # ==========================================
+    # ALL NOTES
+    # ==========================================
+
+    def _settings_all_notes(self, view=None):
+        self._show_note_list(
+            self._sorted_notes(),
+            "Все заметки"
+        )
+
+    def _show_note_list(self, notes, title):
+        activity = self._get_activity()
+
+        if not activity:
+            return
+
+        if not notes:
+            self._show_message(
+                title,
+                "Заметок пока нет."
+            )
+            return
+
+        items = [
+            self._format_note_title(note)
+            for note in notes
+        ]
+
+        builder = AlertDialogBuilder(activity)
+
+        builder.set_title(title)
+
+        def on_select(b, index):
+            if index < 0 or index >= len(notes):
+                return
+
+            note = notes[index]
+
+            b.dismiss()
+
+            self._open_editor(
+                str(note.get("chat_id")),
+                note.get("chat_name", "Чат")
+            )
+
+        builder.set_items(
+            items,
+            on_select
+        )
+
+        builder.set_negative_button(
+            "Закрыть",
+            lambda b, w: b.dismiss()
+        )
+
+        builder.show()
+
+    # ==========================================
+    # SEARCH
+    # ==========================================
+
+    def _settings_search(self, view=None):
+        activity = self._get_activity()
+
+        if not activity:
+            return
+
+        layout = self._make_layout(activity)
+
+        search_input = EditText(activity)
+
+        search_input.setSingleLine(True)
+        search_input.setHint("Текст, чат или тег")
+
+        self._apply_theme_text(
+            search_input,
+            activity
+        )
+
+        layout.addView(search_input)
+
+        builder = AlertDialogBuilder(activity)
+
+        builder.set_title("Поиск заметок")
+        builder.set_view(layout)
+
+        def search(b, w):
+            query = str(
+                search_input.getText().toString()
+            ).strip().lower()
+
+            b.dismiss()
+
+            if not query:
+                return
+
+            results = []
+
+            for note in self.notes.values():
+                searchable = " ".join([
+                    str(note.get("chat_name", "")),
+                    str(note.get("text", "")),
+                    " ".join(note.get("tags", []))
+                ]).lower()
+
+                if query in searchable:
+                    results.append(note)
+
+            results.sort(
+                key=lambda n: (
+                    not n.get("pinned", False),
+                    n.get("updated", "")
+                )
+            )
+
+            self._show_note_list(
+                results,
+                "Результаты: " + str(len(results))
+            )
+
+        builder.set_positive_button(
+            "Найти",
+            search
+        )
+
+        builder.set_negative_button(
+            "Отмена",
+            lambda b, w: b.dismiss()
+        )
+
+        builder.show()
+
+    # ==========================================
+    # EXPORT
+    # ==========================================
+
+    def _settings_export(self, view=None):
+        try:
+            if not self.notes:
+                self._show_message(
+                    "Экспорт",
+                    "Нет заметок для экспорта."
+                )
+                return
+
+            export_dir = get_documents_dir()
+
+            ensure_dir_exists(export_dir)
+
+            export_path = os.path.join(
+                export_dir,
+                self.EXPORT_FILE
+            )
+
+            lines = [
+                "SMART NOTES EXPORT",
+                "Экспорт: " + time.strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                ),
+                "=" * 40,
+                ""
+            ]
+
+            for note in self._sorted_notes():
+
+                lines.append(
+                    "Чат: " + str(
+                        note.get(
+                            "chat_name",
+                            "Без названия"
+                        )
+                    )
+                )
+
+                lines.append(
+                    "ID: " + str(
+                        note.get("chat_id", "")
+                    )
+                )
+
+                lines.append(
+                    "Закреплено: " + (
+                        "Да"
+                        if note.get("pinned")
+                        else "Нет"
+                    )
+                )
+
+                lines.append(
+                    "Теги: " + ", ".join(
+                        note.get("tags", [])
+                    )
+                )
+
+                lines.append(
+                    "Изменено: " + str(
+                        note.get("updated", "")
+                    )
+                )
+
+                lines.append("")
+                lines.append(
+                    note.get("text", "")
+                )
+
+                lines.append("")
+                lines.append("=" * 40)
+                lines.append("")
+
+            write_file(
+                export_path,
+                "\n".join(lines)
+            )
+
+            self._show_export_result(
+                export_path
+            )
+
+        except Exception:
+            self.logger.exception(
+                "Export failed"
+            )
+
+            self._show_message(
+                "Ошибка экспорта",
+                "Не удалось создать TXT-файл."
+            )
+
+    def _show_export_result(self, path):
+        activity = self._get_activity()
+
+        if not activity:
+            return
+
+        builder = AlertDialogBuilder(activity)
+
+        builder.set_title(
+            "Экспорт завершён"
+        )
+
+        builder.set_message(
+            "Файл создан:\n\n" + path
+        )
+
+        def copy_path(b, w):
+            copy_to_clipboard(path)
+            b.dismiss()
+
+        builder.set_positive_button(
+            "Копировать путь",
+            copy_path
+        )
+
+        builder.set_negative_button(
+            "Закрыть",
+            lambda b, w: b.dismiss()
+        )
+
+        builder.show()

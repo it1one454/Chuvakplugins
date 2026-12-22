@@ -1,0 +1,174 @@
+import os
+import platform
+import time
+from typing import Any, List
+from base_plugin import BasePlugin, HookResult, HookStrategy
+from ui.settings import Header, Switch, Text
+
+try:
+    from java import jclass
+except Exception:
+    jclass = None
+
+__id__ = "thekernel"
+__name__ = "TheKernel"
+__description__ = "Выводит информацию об устройстве, процессоре и ядре в стиле neofetch по команде .kernel"
+__author__ = "@sayfolk"
+__version__ = "1.0.0"
+__icon__ = "chuvak327/0"
+
+
+class TheKernelPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.add_on_send_message_hook()
+
+    def create_settings(self) -> List[Any]:
+        return [
+            Header(text="Настройки TheKernel"),
+            Switch(key="show_ascii", text="Показывать логотип Android (ASCII)", default=True),
+            Switch(key="show_ram", text="Показывать оперативную память (RAM)", default=True),
+            Switch(key="show_uptime", text="Показывать аптайм устройства", default=True),
+            Text(text="Использование", subtext="Отправьте .kernel в любой чат для вывода сводки о системе."),
+        ]
+
+    def _get_android_props(self) -> dict:
+        info = {
+            "brand": "",
+            "model": platform.machine(),
+            "device": "",
+            "android": "Android",
+            "sdk": "",
+            "hardware": "",
+            "soc": "",
+            "build_id": "",
+        }
+        if jclass is None:
+            return info
+        try:
+            Build = jclass("android.os.Build")
+            VERSION = jclass("android.os.Build$VERSION")
+            info["brand"] = str(getattr(Build, "BRAND", "") or "")
+            info["model"] = str(getattr(Build, "MODEL", "") or "")
+            info["device"] = str(getattr(Build, "DEVICE", "") or "")
+            info["hardware"] = str(getattr(Build, "HARDWARE", "") or "")
+            info["build_id"] = str(getattr(Build, "ID", "") or "")
+            info["android"] = f"Android {getattr(VERSION, 'RELEASE', '')}"
+            info["sdk"] = str(getattr(VERSION, "SDK_INT", "") or "")
+            soc = getattr(Build, "SOC_MODEL", None)
+            if soc and str(soc) != "unknown":
+                info["soc"] = str(soc)
+        except Exception:
+            pass
+        return info
+
+    def _get_cpu_info(self, fallback_hw: str, fallback_soc: str) -> str:
+        cpu_name = fallback_soc or fallback_hw
+        try:
+            if os.path.exists("/proc/cpuinfo"):
+                with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        if any(k in line for k in ("Hardware", "model name", "Processor")):
+                            parts = line.split(":", 1)
+                            if len(parts) == 2 and parts[1].strip():
+                                val = parts[1].strip()
+                                if not val.isdigit():
+                                    cpu_name = val
+                                    break
+        except Exception:
+            pass
+        cores = os.cpu_count() or "?"
+        arch = platform.machine() or "aarch64"
+        if cpu_name:
+            return f"{cpu_name} ({cores} cores, {arch})"
+        return f"{arch} ({cores} cores)"
+
+    def _get_ram_info(self) -> str:
+        try:
+            if os.path.exists("/proc/meminfo"):
+                mem = {}
+                with open("/proc/meminfo", "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            mem[parts[0].rstrip(":")] = int(parts[1])
+                total_kb = mem.get("MemTotal", 0)
+                avail_kb = mem.get("MemAvailable", mem.get("MemFree", 0))
+                if total_kb > 0:
+                    used_mb = (total_kb - avail_kb) // 1024
+                    total_mb = total_kb // 1024
+                    pct = int((total_kb - avail_kb) * 100 / total_kb)
+                    return f"{used_mb} MiB / {total_mb} MiB ({pct}%)"
+        except Exception:
+            pass
+        return "N/A"
+
+    def _get_uptime(self) -> str:
+        try:
+            if os.path.exists("/proc/uptime"):
+                with open("/proc/uptime", "r", encoding="utf-8") as f:
+                    secs = int(float(f.read().split()[0]))
+                days, rem = divmod(secs, 86400)
+                hours, rem = divmod(rem, 3600)
+                mins, _ = divmod(rem, 60)
+                parts = []
+                if days > 0:
+                    parts.append(f"{days}d")
+                if hours > 0:
+                    parts.append(f"{hours}h")
+                parts.append(f"{mins}m")
+                return " ".join(parts)
+        except Exception:
+            pass
+        return "N/A"
+
+    def _build_neofetch(self) -> str:
+        props = self._get_android_props()
+        brand = props["brand"].capitalize() if props["brand"] else ""
+        model = props["model"]
+        device_title = f"{brand} {model}".strip() if brand and not model.lower().startswith(brand.lower()) else model
+        if props["device"]:
+            device_title += f" ({props['device']})"
+
+        os_str = props["android"]
+        if props["sdk"]:
+            os_str += f" (SDK {props['sdk']})"
+
+        kernel_rel = platform.release() or "Linux"
+        cpu_str = self._get_cpu_info(props["hardware"], props["soc"])
+
+        lines = []
+        if self.get_setting("show_ascii", True):
+            lines.extend([
+                "   ;,           ,;",
+                "    ';,.-----.,;'",
+                "   ,'           ',",
+                "  /    O     O    \\",
+                " |                 |",
+                " '-----------------'",
+                ""
+            ])
+
+        host_tag = f"user@{props['device'] or 'android'}"
+        lines.append(host_tag)
+        lines.append("-" * len(host_tag))
+        lines.append(f"OS: {os_str}")
+        lines.append(f"Host: {device_title}")
+        lines.append(f"Kernel: {kernel_rel}")
+        if props["build_id"]:
+            lines.append(f"Build: {props['build_id']}")
+        lines.append(f"CPU: {cpu_str}")
+        if self.get_setting("show_ram", True):
+            lines.append(f"Memory: {self._get_ram_info()}")
+        if self.get_setting("show_uptime", True):
+            lines.append(f"Uptime: {self._get_uptime()}")
+        lines.append("Client: AyuGram / exteraGram")
+
+        return "```\n" + "\n".join(lines) + "\n```"
+
+    def on_send_message_hook(self, account: int, params: Any) -> HookResult:
+        msg = getattr(params, "message", None)
+        if not isinstance(msg, str) or msg.strip().lower() != ".kernel":
+            return HookResult()
+
+        params.message = self._build_neofetch()
+        return HookResult(strategy=HookStrategy.MODIFY, params=params)

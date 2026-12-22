@@ -1,0 +1,421 @@
+from typing import List, Any, Union, Dict, Optional
+import time, math, threading, functools, re, json, random
+from dataclasses import dataclass
+from weakref import WeakKeyDictionary
+from base_plugin import BasePlugin, MethodHook, MethodReplacement, HookResult, HookStrategy, MenuItemData, MenuItemType
+from android_utils import run_on_ui_thread, log
+from ui.settings import Header, Switch, Divider, Text, Input
+from ui.bulletin import BulletinHelper
+from ui.alert import AlertDialogBuilder
+from client_utils import get_user_config, get_last_fragment, RequestCallback, send_request, get_messages_controller, get_connections_manager
+from hook_utils import find_class, get_private_field, set_private_field
+from java.lang import Long as JavaLong, Boolean as JavaBoolean, Integer as JavaInteger
+from java.util import ArrayList
+from java import jclass, jint
+from java.lang import Class as JClass
+from java.lang.ref import WeakReference
+from android.view import WindowManager, View, Gravity
+from android.content import Intent
+from android.net import Uri
+from android.widget import LinearLayout, EditText, TextView, ScrollView, Button
+from android.graphics import Color as AndroidColor
+from org.telegram.messenger import UserConfig, MessagesController, NotificationCenter, AndroidUtilities, MediaDataController, MessageObject, LocaleController, R, ApplicationLoader
+from org.telegram.tgnet import TLRPC, ConnectionsManager
+from org.telegram.tgnet.tl import TL_bots
+from org.telegram.ui.ActionBar import BaseFragment
+
+
+__id__ = "verifity"
+__name__ = "Verifity"
+__description__ = " визуал Hold / Major + verified checkmark"
+__author__ = "@sayfolk"
+__version__ = "1.0.0"
+__icon__ = "chuvak327/0"
+__min_version__ = "12.1.1"
+
+VERIFY_MAP = {
+    1: (6291816386410847066, "Аккаунт верифицирован организацией «Hold»."),
+    2: (6016937066422604737, "Аккаунт верифицирован организацией «Major»."),
+}
+
+_field_cache = {}
+
+def _cached_field(obj, name):
+    if obj is None:
+        return None
+    try:
+        cls = obj.getClass()
+        key = (str(cls.getName()), str(name))
+        if key in _field_cache:
+            return _field_cache[key]
+        f = cls.getDeclaredField(name)
+        f.setAccessible(True)
+        _field_cache[key] = f
+        return f
+    except Exception:
+        return None
+
+def _set_field(obj, name, value):
+    try:
+        f = _cached_field(obj, name)
+        if f is not None:
+            f.set(obj, value)
+            return True
+        setattr(obj, name, value)
+        return True
+    except Exception:
+        return False
+
+def _create_bot_verification(mode):
+    try:
+        icon, desc = VERIFY_MAP[mode]
+        bv = TL_bots.botVerification()
+        bv.bot_id = 0
+        bv.icon = int(icon)
+        bv.description = str(desc)
+        return bv
+    except Exception:
+        return None
+
+def apply_verify_user(user, mode, checkmark=False):
+    if user is None:
+        return False
+
+    # The ordinary Telegram blue checkmark is an independent verification.
+    _set_field(user, "verified", bool(checkmark))
+
+    _set_field(user, "fake", False)
+    _set_field(user, "scam", False)
+
+    # Hold / Major verification and its profile text are separate from the
+    # ordinary checkmark.  If neither organization is selected, remove the
+    # bot-verification data so the profile text does not appear by itself.
+    if mode in VERIFY_MAP:
+        icon, _ = VERIFY_MAP[mode]
+        _set_field(user, "bot_verification_icon", int(icon))
+        bv = _create_bot_verification(mode)
+        if bv is not None:
+            _set_field(user, "bot_verification", bv)
+    else:
+        _set_field(user, "bot_verification_icon", 0)
+        try:
+            _set_field(user, "bot_verification", None)
+        except Exception:
+            pass
+
+    return True
+
+def apply_verify_full(full, mode, my_id):
+    if full is None:
+        return False
+
+    try:
+        uid = int(getattr(full, "id", 0))
+        if uid and uid != int(my_id):
+            return False
+    except Exception:
+        pass
+
+    # Profile text comes only from Hold/Major selection.
+    if mode in VERIFY_MAP:
+        icon, _ = VERIFY_MAP[mode]
+        bv = _create_bot_verification(mode)
+        if bv is not None:
+            _set_field(full, "bot_verification", bv)
+        _set_field(full, "bot_verification_icon", int(icon))
+    else:
+        _set_field(full, "bot_verification_icon", 0)
+        try:
+            _set_field(full, "bot_verification", None)
+        except Exception:
+            pass
+    return True
+
+
+class VerificationUserHook(MethodHook):
+    def __init__(self, plugin, mode):
+        self.plugin = plugin
+        self.mode = mode
+
+    def after_hooked_method(self, param):
+        try:
+            if self.mode == "get":
+                self.plugin._modify_user(param.getResult())
+            elif self.mode == "put" and param.args:
+                self.plugin._modify_user(param.args[0])
+            elif self.mode == "list" and param.args and param.args[0]:
+                items = param.args[0]
+                for i in range(items.size()):
+                    self.plugin._modify_user(items.get(i))
+            elif self.mode == "updates" and param.args and param.args[0]:
+                updates = param.args[0]
+                if hasattr(updates, "users") and updates.users:
+                    for i in range(updates.users.size()):
+                        self.plugin._modify_user(updates.users.get(i))
+        except Exception:
+            pass
+
+
+class VerificationFullHook(MethodHook):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def after_hooked_method(self, param):
+        try:
+            self.plugin._apply_verify_to_full(param.getResult())
+        except Exception:
+            pass
+
+
+class VerificationPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self.user_id = 0
+        self.verify_mode = 0
+        self.checkmark_enabled = False
+        self.hooks = []
+        self._load_verify_state()
+
+    # Same persistent setting mechanism as the original plugin.
+    def _load_verify_state(self):
+        # Keep the original plugin's persistent verify_mode key for Hold/Major.
+        try:
+            self.verify_mode = int(self.get_setting("verify_mode", 0))
+        except Exception:
+            self.verify_mode = 0
+        try:
+            self.checkmark_enabled = bool(self.get_setting("verified_checkmark", False))
+        except Exception:
+            self.checkmark_enabled = False
+
+    def _save_verify_state(self):
+        self.set_setting("verify_mode", self.verify_mode)
+        self.set_setting("verified_checkmark", self.checkmark_enabled)
+
+    def _modify_user(self, obj):
+        try:
+            if obj is None:
+                return
+            if int(getattr(obj, "id", 0)) != int(self.user_id):
+                return
+            apply_verify_user(obj, self.verify_mode, self.checkmark_enabled)
+        except Exception:
+            pass
+
+    def _apply_verify_to_full(self, full_obj):
+        apply_verify_full(full_obj, self.verify_mode, self.user_id)
+
+    def _apply_verify_to_current(self):
+        if self.verify_mode == 0 and not self.checkmark_enabled:
+            return
+
+        try:
+            my_id = get_user_config().getClientUserId()
+            if my_id <= 0:
+                return
+
+            ctrl = MessagesController.getInstance(UserConfig.selectedAccount)
+
+            user = ctrl.getUser(my_id)
+            if user is not None:
+                apply_verify_user(user, self.verify_mode, self.checkmark_enabled)
+                try:
+                    ctrl.putUser(user, False)
+                except Exception:
+                    pass
+
+            full = ctrl.getUserFull(my_id)
+            if full is not None:
+                apply_verify_full(full, self.verify_mode, my_id)
+
+            try:
+                current = getattr(get_user_config(), "currentUser", None)
+                if current is not None and int(getattr(current, "id", 0)) == int(my_id):
+                    apply_verify_user(current, self.verify_mode, self.checkmark_enabled)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _install_hook(self, class_name, method_name, args, hook):
+        try:
+            cls = find_class(class_name)
+            method = cls.getClass().getDeclaredMethod(method_name, *args)
+            method.setAccessible(True)
+            self.hooks.append(self.hook_method(method, hook))
+            return True
+        except Exception:
+            return False
+
+    def _install_modify_hooks(self):
+        # These are the same storage/controller hooks used by the original
+        # working plugin, so the verification is reapplied when Telegram
+        # refreshes/replaces the User object.
+        self._install_hook(
+            "org.telegram.messenger.UserConfig",
+            "getCurrentUser",
+            [],
+            VerificationUserHook(self, "get")
+        )
+
+        self._install_hook(
+            "org.telegram.messenger.MessagesController",
+            "getUser",
+            [JavaLong.TYPE],
+            VerificationUserHook(self, "get")
+        )
+
+        self._install_hook(
+            "org.telegram.messenger.MessagesStorage",
+            "getUser",
+            [JavaLong.TYPE],
+            VerificationUserHook(self, "get")
+        )
+
+        try:
+            user_class = find_class("org.telegram.tgnet.TLRPC$User")
+            self._install_hook(
+                "org.telegram.messenger.MessagesController",
+                "putUser",
+                [user_class, JavaBoolean.TYPE],
+                VerificationUserHook(self, "put")
+            )
+        except Exception:
+            pass
+
+        try:
+            array_list = find_class("java.util.ArrayList")
+            self._install_hook(
+                "org.telegram.messenger.MessagesStorage",
+                "putUsersAndChats",
+                [array_list, array_list, JavaBoolean.TYPE, JavaBoolean.TYPE],
+                VerificationUserHook(self, "list")
+            )
+        except Exception:
+            pass
+
+        try:
+            updates_class = find_class("org.telegram.tgnet.TLRPC$Updates")
+            self._install_hook(
+                "org.telegram.messenger.MessagesController",
+                "processUpdates",
+                [updates_class, JavaBoolean.TYPE],
+                VerificationUserHook(self, "updates")
+            )
+        except Exception:
+            pass
+
+        # This fixes the missing text at the bottom of the profile.
+        self._install_hook(
+            "org.telegram.messenger.MessagesController",
+            "getUserFull",
+            [JavaLong.TYPE],
+            VerificationFullHook(self)
+        )
+
+    def on_plugin_load(self):
+        self.user_id = get_user_config().getClientUserId()
+        self._load_verify_state()
+        self._install_modify_hooks()
+
+        if self.verify_mode > 0:
+            run_on_ui_thread(self._apply_verify_to_current)
+
+    def on_plugin_unload(self):
+        for h in self.hooks:
+            try:
+                self.unhook_method(h)
+            except Exception:
+                pass
+        self.hooks.clear()
+
+    def create_settings(self) -> List[Any]:
+        org_status = {
+            0: "Выкл",
+            1: "Hold",
+            2: "Major",
+        }.get(self.verify_mode, "Выкл")
+
+        return [
+            Header("Верификация"),
+            Switch(
+                "verify_hold",
+                "Hold",
+                default=(self.verify_mode == 1),
+                on_change=lambda v: self._on_verify_switch(1, v)
+            ),
+            Switch(
+                "verify_major",
+                "Major",
+                default=(self.verify_mode == 2),
+                on_change=lambda v: self._on_verify_switch(2, v)
+            ),
+            Switch(
+                "verified_checkmark",
+                "Обычная галочка ✓",
+                default=self.checkmark_enabled,
+                on_change=self._on_checkmark_switch
+            ),
+            Text(f"Организация: {org_status} | Галочка: {'вкл' if self.checkmark_enabled else 'выкл'}"),
+            Divider("Hold/Major и обычная галочка включаются отдельно. Текст профиля сохраняется вместе с Hold/Major."),
+            Text(
+                "Канал автора: @sayfolk",
+                subtext="Нажми, чтобы открыть канал в Telegram",
+                icon="msg_channel",
+                accent=True,
+                on_click=self._open_author_channel,
+            ),
+        ]
+
+    def _open_author_channel(self, view=None):
+        """Open the author's Telegram channel when its settings row is tapped."""
+        url = "https://t.me/chuvakplugin"
+        try:
+            # Prefer Telegram's own link handler when a fragment is available.
+            fragment = get_last_fragment()
+            if fragment is not None:
+                try:
+                    fragment.openTelegramLink(url)
+                    return
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        try:
+            # Fallback to Android's URL resolver (Telegram or browser).
+            intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context = ApplicationLoader.applicationContext
+            context.startActivity(intent)
+            return
+        except Exception as e:
+            try:
+                log("Verifity: could not open @sayfolk: " + str(e))
+                BulletinHelper.show_error("Не удалось открыть канал @sayfolk")
+            except Exception:
+                pass
+
+    def _on_verify_switch(self, mode, enabled):
+        if enabled:
+            self.verify_mode = mode
+        elif self.verify_mode == mode:
+            self.verify_mode = 0
+
+        self._save_verify_state()
+        run_on_ui_thread(self._apply_verify_to_current)
+
+        try:
+            name = {0: "Выкл", 1: "Hold", 2: "Major"}[self.verify_mode]
+            BulletinHelper.show_success("Организация: " + name)
+        except Exception:
+            pass
+
+    def _on_checkmark_switch(self, enabled):
+        self.checkmark_enabled = bool(enabled)
+        self._save_verify_state()
+        run_on_ui_thread(self._apply_verify_to_current)
+        try:
+            BulletinHelper.show_success("Галочка: " + ("вкл ✓" if self.checkmark_enabled else "выкл"))
+        except Exception:
+            pass
