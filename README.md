@@ -57,7 +57,7 @@ This repository contains custom plugins for ExteraGram, designed to expand Teleg
 | Verifity | Visual Hold/Major and a verification badge | 1.0 | [⬇ Download](https://github.com/it1one454/Chuvakplugins/blob/main/plugins/verifity.plugin?download=1) |
 | TheKernel | Displays device, processor and kernel information in a Neofetch-style format | 1.0.0 | [⬇ Download](https://github.com/it1one454/Chuvakplugins/blob/main/plugins/TheKernel.plugin?download=1) |
 | Antispam | Collapses repeated messages and rapid-fire spam in chats | 1.0.0 | [⬇ Download](https://github.com/it1one454/Chuvakplugins/raw/refs/heads/main/plugins/antispam-1.0.0.elyx?download=1) |
-||||
+| PluginLabaratory | ExteraGram’s built-in plugin development workshop: projects, validation, building, and plugin management | 1.1.0 | [⬇ Download](https://github.com/it1one454/Chuvakplugins/raw/refs/heads/main/plugins/plugin_laboratory.elyx) |
 
 ## 📥 Installation
 
